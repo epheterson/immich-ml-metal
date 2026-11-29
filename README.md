@@ -34,7 +34,7 @@ INFO: predict: 3 task(s) [clip+facial-recognition+ocr] completed in 135ms
 
 - Apple Silicon Mac (M1/M2/M3/M4 — Intel not supported)
 - macOS Tahoe (26) or later — may work on earlier, untested
-- Python 3.11 (3.13 lacks some required wheels)
+- Python 3.11 or later (tested on 3.13)
 - Xcode Command Line Tools (`xcode-select --install`) — `insightface` builds from source and needs a compiler
 - A running Immich server (this replaces only the ML service)
 
@@ -44,8 +44,7 @@ INFO: predict: 3 task(s) [clip+facial-recognition+ocr] completed in 135ms
 git clone https://github.com/sebastianfredette/immich-ml-metal.git
 cd immich-ml-metal
 
-# Use Python 3.11 — 3.13 doesn't yet have all required wheels
-python3.11 -m venv .venv
+python3.13 -m venv .venv
 source .venv/bin/activate
 
 pip install -r requirements.txt
