@@ -41,6 +41,11 @@ STUB_MODE = os.getenv("STUB_MODE", "false").lower() == "true"
 MODEL_UNLOAD_STRATEGY = os.getenv("MODEL_UNLOAD_STRATEGY", "pressure")
 MODEL_IDLE_TIMEOUT = int(os.getenv("MODEL_IDLE_TIMEOUT", "120"))
 MODEL_MEMORY_FLOOR_MB = int(os.getenv("MODEL_MEMORY_FLOOR_MB", "500"))
+# kern.memorystatus_vm_pressure_level at or above this means the OS is asking for
+# memory back (2=warn, 4=critical). Warn, not critical: on a machine that swaps
+# rather than stalling, critical may never be reached — warn was the level
+# observed throughout the 28-day 2.6 GB retention this threshold exists to end.
+_VM_PRESSURE_WARN = 2
 # Minimum idle time before a model is eligible for pressure-based unloading
 _PRESSURE_IDLE_MIN_SEC = 30
 _model_last_used: dict[str, float] = {}
@@ -59,8 +64,44 @@ def _mark_model_busy(model_type: str) -> None:
     _model_busy.add(model_type)
 
 
+def _vm_pressure_level() -> int | None:
+    """The kernel's own memory-pressure verdict: 1=normal, 2=warn, 4=critical.
+
+    This is the signal macOS itself uses to ask processes to free memory — the
+    same one ``DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`` fires on. Returns None when
+    it cannot be read, so callers can fall back rather than read "unknown" as
+    "critical" and unload on every cycle.
+    """
+    try:
+        import subprocess
+
+        out = subprocess.check_output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=5)
+        return int(out.decode().strip())
+    except Exception:
+        return None
+
+
 def _available_memory_mb() -> int:
-    """Check available memory (free + inactive pages) via vm_stat."""
+    """Memory available without swapping, in MB.
+
+    Asks the kernel FIRST, because the page-count arithmetic below cannot detect
+    the case this function exists to catch. `free + inactive` overstates
+    availability badly under real pressure: macOS keeps a large inactive list and
+    responds by compressing and swapping rather than draining it, so the figure
+    stays in the GBs while the machine thrashes.
+
+    Measured on a 24 GB host 2026-08-01: free+inactive reported 2452 MB — far
+    above the 500 MB floor, so an idle CLIP model held 2.6 GB of unified memory
+    for 28 days and never unloaded — while free was 68 MB, the compressor held
+    7.2 GB, and swap churned ~147 MB/s in BOTH directions. The kernel reported
+    pressure level 2 (warn) throughout. A LEVEL of free pages is the wrong
+    question; whether the OS is asking for memory back is the right one.
+
+    The page math is kept only as the fallback for when the sysctl is unreadable.
+    """
+    level = _vm_pressure_level()
+    if level is not None and level >= _VM_PRESSURE_WARN:
+        return 0
     try:
         import subprocess
         import re
@@ -155,9 +196,18 @@ def _start_idle_monitor() -> None:
 
 
 # Dedicated thread pool for ML inference — reuses threads instead of
-# creating a new one per asyncio.to_thread() call. 
+# creating a new one per asyncio.to_thread() call.
+#
+# A single request fans out one pool job per task type (CLIP, facial-recognition,
+# OCR), so up to MAX_TASKS_PER_REQUEST jobs run concurrently for one request. The
+# request semaphore caps concurrent *requests* at max_concurrent_requests; size
+# the pool to their product so concurrent multi-task requests genuinely overlap
+# their independent compute units (GPU/ANE/CPU) instead of starving each other.
+# MLX work still runs one call at a time on its own thread (mlx_thread.py);
+# the extra pool threads let Vision and CoreML jobs proceed beside it.
+MAX_TASKS_PER_REQUEST = 3
 _inference_pool = ThreadPoolExecutor(
-    max_workers=settings.max_concurrent_requests,
+    max_workers=settings.max_concurrent_requests * MAX_TASKS_PER_REQUEST,
     thread_name_prefix="ml-inference",
 )
 
@@ -435,18 +485,33 @@ async def predict(
     Returns:
         JSONResponse with inference results
     """
-    # Apply backpressure via semaphore
+    # Apply backpressure via semaphore. The timeout bounds only the time spent
+    # WAITING for a slot — not the inference itself. _process_predict dispatches
+    # to _inference_pool via run_in_executor, which cannot be cancelled: once a
+    # thread starts inference it runs to completion. Wrapping the processing in a
+    # timeout would just abandon nearly-finished work while the pool thread keeps
+    # running, orphaning a slot and cascading timeouts under sustained overload
+    # (ml-7j8.2). So we time out the acquire, then run to completion uncancelled.
     semaphore = get_request_semaphore()
+    acquired = False
     try:
-        # Use timeout to avoid indefinite queuing
         async with asyncio.timeout(settings.request_timeout):
-            async with semaphore:
-                return await _process_predict(entries, image, text)
+            await semaphore.acquire()
+            acquired = True
     except asyncio.TimeoutError:
+        # Defensive: if the timeout fired exactly as acquire() succeeded, hand
+        # the permit back so a boundary race can't leak a slot.
+        if acquired:
+            semaphore.release()
         raise HTTPException(
             status_code=503,
             detail="Service overloaded, request timed out waiting in queue",
         )
+
+    try:
+        return await _process_predict(entries, image, text)
+    finally:
+        semaphore.release()
 
 
 async def _process_predict(

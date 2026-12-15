@@ -104,6 +104,9 @@ Set via environment, or edit defaults in `src/config.py` (the full list lives th
 | `ML_FACE_MIN_SCORE` | `0.7` | Face detection confidence threshold |
 | `ML_OCR_LANGUAGE_CORRECTION` | `true` | Disable for serials/codes |
 | `MODEL_UNLOAD_STRATEGY` | `pressure` | `pressure` (unload idle models when RAM low), `timeout`, or `never` |
+| `ML_MAX_CONCURRENT_REQUESTS` | `4` | Requests processed at once; more wait in a queue |
+| `ML_REQUEST_TIMEOUT` | `120` | Seconds a request may wait in that queue before a 503; does not cap inference itself |
+| `ML_MAX_IMAGE_SIZE` | `52428800` | Largest upload accepted, in bytes (50 MB) |
 | `ML_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `ML_CLIP_MODEL` | `ViT-B-32__openai` | *Fallback* CLIP model (overridden per-request by Immich) |
 | `ML_FACE_MODEL` | `buffalo_l` | *Fallback* face model (overridden per-request by Immich) |
